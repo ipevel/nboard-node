@@ -137,6 +137,25 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		return fmt.Errorf("create xray: %w", err)
 	}
 
+	// ── Pre-Phase 3: release shared UDP sockets held by the old instance ──
+	// SO_REUSEPORT lets two sockets bind the same UDP port, so the kernel may
+	// keep delivering datagrams to the dying instance after swap. Close the
+	// old one first to guarantee a single live listener.
+	if bindsSharedUDPPort(nodeConfig) {
+		x.mu.Lock()
+		oldUDP := x.instance
+		oldLD := x.limitDispatcher
+		x.instance = nil
+		x.limitDispatcher = nil
+		x.running.Store(false)
+		x.mu.Unlock()
+		if oldUDP != nil {
+			closeOld(oldUDP, oldLD)
+			// wait briefly so the OS releases the port before rebinding
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
 	if err := startWithTimeout(inst, startTimeout); err != nil {
 		inst.Close()
@@ -666,6 +685,51 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 		go inst.Close()
 		return fmt.Errorf("start xray: timeout after %v", timeout)
 	}
+}
+
+// bindsSharedUDPPort reports whether nodeConfig makes the kernel bind a UDP
+// socket that a still-draining instance could hold concurrently under
+// SO_REUSEPORT. Such transports must release the old listener before the new
+// one starts, otherwise datagrams are split between the two sockets.
+func bindsSharedUDPPort(nodeConfig *model.NodeSpec) bool {
+	if nodeConfig == nil {
+		return false
+	}
+	switch strings.ToLower(nodeConfig.Protocol) {
+	case "tuic", "hysteria", "hysteria2":
+		return true
+	}
+	if strings.ToLower(nodeConfig.Network) != "xhttp" {
+		return false
+	}
+	if alpn, ok := nodeConfig.NetworkSettings["alpn"]; ok && alpn != nil {
+		return alpnIsH3Only(alpn)
+	}
+	return alpnIsH3Only(nodeConfig.TLSSettings["alpn"])
+}
+
+// alpnIsH3Only reports whether the panel-supplied ALPN value consists of
+// exactly "h3", which is what makes Xray serve XHTTP over QUIC.
+func alpnIsH3Only(v any) bool {
+	var values []string
+	switch t := v.(type) {
+	case string:
+		values = []string{t}
+	case []string:
+		values = t
+	case []any:
+		for _, item := range t {
+			if s, ok := item.(string); ok {
+				values = append(values, s)
+			}
+		}
+	default:
+		return false
+	}
+	if len(values) != 1 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(values[0]), "h3")
 }
 
 // closeOld shuts down a previously running instance and its dispatcher.
